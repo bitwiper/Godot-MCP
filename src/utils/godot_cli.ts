@@ -330,6 +330,9 @@ export async function captureScreenshot(
   windowTitle: string = 'Godot',
   delay: number = 1
 ): Promise<{ success: boolean; message: string; path?: string }> {
+  // Purpose: capture the requested Godot window with a platform-native screenshot API.
+  // Input parameters: outputPath is the destination PNG, windowTitle selects the target window, and delay is the capture delay in seconds.
+  // Key steps: choose the platform branch, capture only the requested window on Windows, and report the resulting file.
   const platform = os.platform();
 
   try {
@@ -407,17 +410,94 @@ export async function captureScreenshot(
     }
 
     if (platform === 'win32') {
-      // Windows: use PowerShell to capture screen.
-      // absPath is embedded as a PowerShell single-quoted literal; single quotes
-      // inside the path are escaped by doubling. Inside single quotes, $ and ;
-      // are literal, so no further escaping is needed.
+      // Windows: locate the requested top-level Godot window and capture its client area.
       const absPath = path.resolve(outputPath);
-      const psCmd = `Add-Type -AssemblyName System.Windows.Forms; $s=[System.Windows.Forms.Screen]::AllScreens[0]; $b=new-object Drawing.Bitmap($s.Bounds.Width,$s.Bounds.Height); $g=[Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($s.Bounds.Location, [Drawing.Point]::Empty, $s.Bounds.Size); $b.Save('${absPath.replace(/'/g, "''")}'); $g.Dispose(); $b.Dispose()`;
-      await spawnAwait('powershell', ['-Command', psCmd], 10000);
+      const requestedTitle = windowTitle.trim() || 'Godot';
+      const titleLiteral = `'${requestedTitle.replace(/'/g, "''")}'`;
+      const pathLiteral = `'${absPath.replace(/'/g, "''")}'`;
+      const numericDelay = Number(delay);
+      const delayMs = Number.isFinite(numericDelay) ? Math.max(0, Math.round(numericDelay * 1000)) : 1000;
+      const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+public static class GodotMcpWindowNative {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")]
+    public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr hWnd, ref Point point);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int command);
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")]
+    public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint flags);
+}
+'@ -ReferencedAssemblies System.Drawing
+
+$needle = ${titleLiteral}
+$target = Get-Process | Where-Object {
+    $_.MainWindowHandle -ne 0 -and
+    $_.MainWindowTitle -and
+    ($_.MainWindowTitle -eq $needle -or $_.MainWindowTitle.Contains($needle))
+} | Sort-Object @{ Expression = { if ($_.MainWindowTitle -eq $needle) { 0 } else { 1 } } } | Select-Object -First 1
+if (-not $target) { throw "Godot debug window not found: $needle" }
+
+$hwnd = [IntPtr]$target.MainWindowHandle
+if ([GodotMcpWindowNative]::IsIconic($hwnd)) {
+    [void][GodotMcpWindowNative]::ShowWindow($hwnd, 9)
+    Start-Sleep -Milliseconds 250
+}
+[void][GodotMcpWindowNative]::SetForegroundWindow($hwnd)
+Start-Sleep -Milliseconds ${delayMs}
+
+$client = New-Object GodotMcpWindowNative+RECT
+if (-not [GodotMcpWindowNative]::GetClientRect($hwnd, [ref]$client)) { throw "Unable to read Godot window client rectangle" }
+$origin = New-Object System.Drawing.Point
+if (-not [GodotMcpWindowNative]::ClientToScreen($hwnd, [ref]$origin)) { throw "Unable to convert Godot client rectangle to screen coordinates" }
+$width = $client.Right - $client.Left
+$height = $client.Bottom - $client.Top
+if ($width -le 0 -or $height -le 0) { throw "Godot debug window has no drawable client area" }
+
+$bitmap = New-Object System.Drawing.Bitmap($width, $height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+$deviceContext = [IntPtr]::Zero
+$printed = $false
+try {
+    $deviceContext = $graphics.GetHdc()
+    $printed = [GodotMcpWindowNative]::PrintWindow($hwnd, $deviceContext, 3)
+}
+finally {
+    if ($deviceContext -ne [IntPtr]::Zero) { $graphics.ReleaseHdc($deviceContext) }
+    $graphics.Dispose()
+}
+
+if (-not $printed) {
+    $fallbackGraphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $fallbackGraphics.CopyFromScreen($origin.X, $origin.Y, 0, 0, (New-Object System.Drawing.Size($width, $height)), [System.Drawing.CopyPixelOperation]::SourceCopy)
+    }
+    finally {
+        $fallbackGraphics.Dispose()
+    }
+}
+
+$bitmap.Save(${pathLiteral}, [System.Drawing.Imaging.ImageFormat]::Png)
+$bitmap.Dispose()
+`;
+      const encodedScript = Buffer.from(psScript, 'utf16le').toString('base64');
+      await spawnAwait('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedScript], 15000);
       if (fs.existsSync(absPath)) {
-        return { success: true, message: `Screenshot saved to ${absPath}`, path: absPath };
+        return { success: true, message: `Screenshot saved to ${absPath} (Godot window client area: ${requestedTitle})`, path: absPath };
       }
-      return { success: false, message: 'PowerShell screenshot failed' };
+      return { success: false, message: `Godot window capture failed for: ${requestedTitle}` };
     }
 
     return { success: false, message: `Unsupported platform: ${platform}` };
